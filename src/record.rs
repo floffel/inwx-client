@@ -831,15 +831,51 @@ fn validate_content_type(record_type: &RecordType, trimmed: &str) -> Result<()> 
                     format!("a {other} record needs a host name, not the address {trimmed:?}"),
                 ));
             }
-            Hostname::parse(trimmed).map(|_| ()).map_err(|_| {
-                Error::validation(
-                    "record.content",
-                    format!("{trimmed:?} is not a valid host name for a {other} record"),
-                )
+            Hostname::parse(trimmed).map(|_| ()).or_else(|_| {
+                // A CNAME target may be a service-style name with underscore labels:
+                // ACM's DNS-validation targets (`_x.y.acm-validations.aws`) are one,
+                // and a validation CNAME cannot be published without them.
+                if *other == RecordType::Cname && is_underscore_service_name(trimmed) {
+                    Ok(())
+                } else {
+                    Err(Error::validation(
+                        "record.content",
+                        format!("{trimmed:?} is not a valid host name for a {other} record"),
+                    ))
+                }
             })
         }
         _ => Ok(()),
     }
+}
+
+/// A DNS name whose labels are `[A-Za-z0-9_-]`, none empty, none over 63 bytes, none starting
+/// or ending with a hyphen, and at least one starting with an underscore. The strict
+/// [`Hostname`] refuses these; they are legitimate CNAME targets (ACM validation, DKIM-style
+/// service labels).
+fn is_underscore_service_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut underscore = false;
+    for label in name.split('.') {
+        let bytes = label.as_bytes();
+        let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+            return false;
+        };
+        if bytes.len() > 63
+            || *first == b'-'
+            || *last == b'-'
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return false;
+        }
+        underscore |= *first == b'_';
+    }
+    underscore
 }
 
 /// A validated set of records for one zone.
@@ -1712,6 +1748,28 @@ mod tests {
             let text = record_type.to_string();
             assert_eq!(&RecordType::parse(&text).unwrap(), record_type);
             assert_eq!(text, record_type.as_str());
+        }
+    }
+
+    #[test]
+    fn a_cname_may_target_an_underscore_service_name() {
+        let acm = "_0123abcd.abcd.acm-validations.aws.";
+        let spec = RecordSpec::new(RecordType::Cname, "_abc.shop", acm).unwrap();
+        assert_eq!(spec.content(), acm);
+        // Other types and plain bad names keep the strict check.
+        assert!(RecordSpec::new(RecordType::Mx, "@", "_mail.example.com").is_err());
+        assert!(RecordSpec::new(RecordType::Cname, "www", "under_score.example.com").is_err());
+        for bad in [
+            "_a..b",
+            "-_a.example.com",
+            "_a-.example.com",
+            "_a b.example.com",
+            "_a.exämple.de",
+        ] {
+            assert!(
+                RecordSpec::new(RecordType::Cname, "www", bad).is_err(),
+                "{bad} must stay refused"
+            );
         }
     }
 
